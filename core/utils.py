@@ -20,6 +20,12 @@ def reveal_in_explorer(path: Path) -> None:
         pass
 
 
+def resource_path(name: str) -> Path:
+    """定位随程序分发的资源；PyInstaller 打包后从解包目录读取。"""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / "assets" / name
+
+
 def human_size(num: int) -> str:
     size = float(num)
     for unit in ("B", "KB", "MB", "GB", "TB"):

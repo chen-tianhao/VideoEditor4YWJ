@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QFont, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from config import Config
 from core import ffmpeg, ops
-from core.utils import is_writable_dir, reveal_in_explorer
+from core.utils import is_writable_dir, resource_path, reveal_in_explorer
 from ui import theme
 from ui.job import FrameThread, JobThread
 from ui.setup_dialog import FfmpegSetupDialog
@@ -47,6 +47,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("VideoEditor4YWJ")
         self.setAcceptDrops(True)
+        self._apply_icon()
 
         self.cfg = Config()
         self.ffmpeg_path: str = ""
@@ -78,6 +79,15 @@ class MainWindow(QMainWindow):
         self._init_ffmpeg()
         self._sync_chips()
         self._refresh()
+
+    def _apply_icon(self) -> None:
+        for name in ("icon.ico", "icon.png"):
+            path = resource_path(name)
+            if path.exists():
+                icon = QIcon(str(path))
+                if not icon.isNull():
+                    self.setWindowIcon(icon)
+                    return
 
     # ==================================================================
     # 构建界面

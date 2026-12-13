@@ -63,8 +63,21 @@ ui/setup_dialog.py      ffmpeg 路径设置
 ui/job.py               后台线程（执行任务 / 抽帧）
 ui/widgets/timeline.py  时间轴双滑块
 ui/widgets/preview.py   预览画布与裁剪框
+assets/icon.svg         图标源文件（预览画面 + 裁剪时间轴）
+assets/icon.ico/.png    由 svg 生成的多尺寸图标，程序运行时读取
+tools/make_icon.py      图标生成脚本
 tests/                  自检脚本
 ```
+
+## 图标
+
+图标以 `assets/icon.svg` 为源，运行时读取 `assets/icon.ico`（含 16–256 共 7 档尺寸）。改完 svg 后重新生成：
+
+```bash
+python tools/make_icon.py
+```
+
+只依赖 PySide6 自带的 QtSvg，不需要额外装任何东西。
 
 ## 自检
 
@@ -76,6 +89,14 @@ python tests/test_regress.py  # 历史缺陷回归：兜底探测、不覆盖、
 ```
 
 测试产物都落在 `.runtime/`（已忽略）。
+
+## 打包（可选）
+
+```bash
+pyinstaller -F -w --name VideoEditor4YWJ --icon assets/icon.ico --add-data "assets;assets" main.py
+```
+
+`--add-data` 是必需的，否则打包后找不到图标文件。
 
 ## 已知取舍
 

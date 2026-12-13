@@ -23,6 +23,7 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
+    app.setWindowIcon(window.windowIcon())
 
     if len(sys.argv) > 1:
         candidates = [Path(p) for p in sys.argv[1:] if Path(p).is_file()]
