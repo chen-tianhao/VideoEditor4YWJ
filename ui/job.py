@@ -31,13 +31,17 @@ class JobThread(QThread):
         return self._cancel.is_set()
 
     def run(self) -> None:  # noqa: D401
-        code, err = ffmpeg.run(
-            self._argv,
-            self._expected,
-            on_progress=lambda pct, clock, eta: self.progress.emit(pct, clock, eta),
-            on_log=lambda line: self.log.emit(line),
-            is_cancelled=self._cancel.is_set,
-        )
+        try:
+            code, err = ffmpeg.run(
+                self._argv,
+                self._expected,
+                on_progress=lambda pct, clock, eta: self.progress.emit(pct, clock, eta),
+                on_log=lambda line: self.log.emit(line),
+                is_cancelled=self._cancel.is_set,
+            )
+        except Exception as exc:  # 线程内异常也必须回报，否则界面会一直卡在“处理中”
+            self.done.emit(-1, [f"任务异常：{exc!r}"])
+            return
         self.done.emit(code, err[-12:])
 
 
@@ -56,5 +60,8 @@ class FrameThread(QThread):
         self._out = out_png
 
     def run(self) -> None:  # noqa: D401
-        ok = ffmpeg.extract_frame(self._ffmpeg, self._media, self._at, self._out)
+        try:
+            ok = ffmpeg.extract_frame(self._ffmpeg, self._media, self._at, self._out)
+        except Exception:
+            ok = False
         self.ready.emit(ok, str(self._out), self._at)

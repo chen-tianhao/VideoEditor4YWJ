@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,18 +17,6 @@ def reveal_in_explorer(path: Path) -> None:
         else:
             subprocess.Popen(["xdg-open", str(path.parent)])
     except OSError:
-        pass
-
-
-def open_folder(path: Path) -> None:
-    try:
-        if sys.platform.startswith("win"):
-            os.startfile(str(path))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path)])
-    except (OSError, AttributeError):
         pass
 
 

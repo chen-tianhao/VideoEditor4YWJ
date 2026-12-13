@@ -93,23 +93,34 @@ class TrimBar(QWidget):
             font = QFont(self.font())
             font.setPointSizeF(9.0)
             p.setFont(font)
+            metrics = p.fontMetrics()
+
+            start_txt = fmt_clock(self._start)
+            end_txt = fmt_clock(self._end)
+            dur_txt = fmt_clock(self._end - self._start)
+
+            sw = metrics.horizontalAdvance(start_txt)
+            ew = metrics.horizontalAdvance(end_txt)
+            dw = metrics.horizontalAdvance(dur_txt)
+
+            sx = min(max(0.0, x1 - sw / 2.0), max(0.0, self.width() - sw))
+            ex = min(max(0.0, x2 - ew / 2.0), max(0.0, self.width() - ew))
+
             p.setPen(QColor(theme.MUTED))
-            p.drawText(
-                QRectF(track.left(), 0, track.width() / 2, 16),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                fmt_clock(self._start),
-            )
-            p.drawText(
-                QRectF(track.center().x(), 0, track.width() / 2, 16),
-                Qt.AlignRight | Qt.AlignVCenter,
-                fmt_clock(self._end),
-            )
-            p.setPen(QColor(theme.ACCENT))
-            p.drawText(
-                QRectF(x1, 0, max(0.0, x2 - x1), 16),
-                Qt.AlignHCenter | Qt.AlignVCenter,
-                fmt_clock(self._end - self._start),
-            )
+            p.drawText(QRectF(sx, 0, sw, 16), Qt.AlignLeft | Qt.AlignVCenter, start_txt)
+            p.drawText(QRectF(ex, 0, ew, 16), Qt.AlignLeft | Qt.AlignVCenter, end_txt)
+
+            # 中间显示选中时长，空间不够就让位给起止刻度
+            cx = (x1 + x2) / 2.0 - dw / 2.0
+            if (
+                x2 - x1 > dw + 40
+                and cx > sx + sw + 6
+                and cx + dw < ex - 6
+            ):
+                p.setPen(QColor(theme.ACCENT))
+                p.drawText(
+                    QRectF(cx, 0, dw, 16), Qt.AlignLeft | Qt.AlignVCenter, dur_txt
+                )
         else:
             p.setPen(QColor(theme.MUTED))
             p.drawText(self.rect(), Qt.AlignCenter, "载入文件后可拖动选择范围")

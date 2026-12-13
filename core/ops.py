@@ -123,7 +123,7 @@ def build(
     dst_s = str(dst)
 
     if params.op == "trim":
-        if params.exact or not info.has_video:
+        if params.exact:
             # 精确：定位后重编码，切点可落在任意帧
             argv += [
                 "-ss",
@@ -133,7 +133,8 @@ def build(
                 "-t",
                 f"{params.duration:.3f}",
             ]
-            argv += ENCODE_ARGS
+            if info.has_video:
+                argv += ENCODE_ARGS
             argv += ["-c:a", "aac", "-b:a", "192k"] if info.has_audio else ["-an"]
             argv += [dst_s]
             return Command(argv, params.duration, True, "重编码 · 切点精确到帧")

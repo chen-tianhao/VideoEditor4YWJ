@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from config import Config
 from core import ffmpeg, ops
-from core.utils import is_writable_dir, open_folder
+from core.utils import is_writable_dir, reveal_in_explorer
 from ui import theme
 from ui.job import FrameThread, JobThread
 from ui.setup_dialog import FfmpegSetupDialog
@@ -62,9 +63,11 @@ class MainWindow(QMainWindow):
         self._frame_seq = 0
         self._out_touched = False
         self._last_output: Path | None = None
-        self._cur_total = 0.0
+        self._current_dst: Path | None = None
+        self._failures: list[tuple[str, str]] = []
+        self._succeeded = 0
 
-        self._tmp = Path(tempfile.gettempdir()) / "VideoEditor4YWJ"
+        self._tmp = Path(tempfile.gettempdir()) / f"VideoEditor4YWJ-{os.getpid()}"
         self._tmp.mkdir(parents=True, exist_ok=True)
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
@@ -225,6 +228,8 @@ class MainWindow(QMainWindow):
         root.addWidget(self.log)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.start_job)
+        # 所有控件就绪后手工同步一次预设高亮
+        self._on_speed_slider(self.speed_slider.value())
 
     # ---------- 参数页 ----------
     def _page_trim(self) -> QWidget:
@@ -269,6 +274,8 @@ class MainWindow(QMainWindow):
         lay.setSpacing(6)
         lay.addWidget(self._plain("保留画面、丢弃声音。使用流拷贝，不需要重新编码。"))
         lay.addWidget(self._muted("无需其他参数，输出容器沿用原文件。"))
+        self.lbl_video_plan = self._muted("")
+        lay.addWidget(self.lbl_video_plan)
         lay.addStretch(1)
         return page
 
@@ -291,12 +298,15 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(6)
+        self.speed_buttons: list[tuple[float, QPushButton]] = []
         for value in (0.5, 0.75, 1.0, 1.5, 2.0, 4.0):
             btn = QPushButton(f"{value:g}×")
             btn.setObjectName("chip")
+            btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setMinimumWidth(52)
             btn.clicked.connect(lambda _c=False, v=value: self._set_speed(v))
+            self.speed_buttons.append((value, btn))
             row.addWidget(btn)
         row.addStretch(1)
         lay.addLayout(row)
@@ -307,6 +317,7 @@ class MainWindow(QMainWindow):
         self.speed_slider.setRange(25, 400)
         self.speed_slider.setSingleStep(5)
         self.speed_slider.setValue(100)
+        # 连接放在 setValue 之后：构建期触发信号会访问尚未创建的控件
         self.speed_slider.valueChanged.connect(self._on_speed_slider)
         row2.addWidget(self.speed_slider, 1)
         self.lbl_speed = QLabel("1×")
@@ -327,10 +338,13 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.sp_w = self._spin(2, 100000, "宽")
-        self.sp_h = self._spin(2, 100000, "高")
-        self.sp_x = self._spin(0, 100000, "X")
-        self.sp_y = self._spin(0, 100000, "Y")
+        self.sp_w = self._spin(2, 100000)
+        self.sp_h = self._spin(2, 100000)
+        self.sp_x = self._spin(0, 100000)
+        self.sp_y = self._spin(0, 100000)
+        for spin in (self.sp_w, self.sp_h, self.sp_x, self.sp_y):
+            # 全部建好后再连接，避免构建期 setRange 触发信号时控件尚未就绪
+            spin.valueChanged.connect(self._on_crop_spin)
         for label, spin in (
             ("宽", self.sp_w),
             ("高", self.sp_h),
@@ -369,11 +383,10 @@ class MainWindow(QMainWindow):
         lbl.setStyleSheet("font-size:13px;")
         return lbl
 
-    def _spin(self, low: int, high: int, _name: str) -> QSpinBox:
+    def _spin(self, low: int, high: int) -> QSpinBox:
         spin = QSpinBox()
         spin.setRange(low, high)
         spin.setFixedWidth(84)
-        spin.valueChanged.connect(self._on_crop_spin)
         return spin
 
     # ==================================================================
@@ -397,9 +410,10 @@ class MainWindow(QMainWindow):
         self.ffprobe_path = ffmpeg.find_ffprobe(path) or ""
         self.cfg.set("ffmpeg", path)
         self.cfg.save()
-        self.btn_ff.setText(f"●  ffmpeg {version}")
+        short = version.split("-")[0].split("_")[0]
+        self.btn_ff.setText(f"●  ffmpeg {short}")
         self.btn_ff.setStyleSheet(f"color:{theme.SUCCESS}; font-size:12px;")
-        self.btn_ff.setToolTip(path)
+        self.btn_ff.setToolTip(f"{version}\n{path}\n点击修改路径")
         if self.current:
             self._schedule_preview()
 
@@ -435,24 +449,56 @@ class MainWindow(QMainWindow):
         files = [f for f in files if f.is_file()]
         if not files:
             return
-        if not self.ffprobe_path:
+        if not self.ffmpeg_path:
             self._setup_ffmpeg()
-            if not self.ffprobe_path:
+            if not self.ffmpeg_path:
                 QMessageBox.warning(self, "需要 ffmpeg", "请先设置 ffmpeg 路径。")
                 return
 
+        # 逐个探测，直到找到第一个可用的媒体文件；排在它前面的非媒体文件直接剔除，
+        # 否则“第一个文件是垃圾”会整批拒绝，用户还得自己挑出来重拖
         self.medias.clear()
+        dropped: list[str] = []
+        first: Path | None = None
+        info: ffmpeg.MediaInfo | None = None
+        start = 0
+        for index, path in enumerate(files):
+            probed = ffmpeg.probe(self.ffprobe_path, path, self.ffmpeg_path)
+            self.medias[path] = probed
+            if probed.has_video or probed.has_audio:
+                first, info, start = path, probed, index
+                break
+            dropped.append(path.name)
+
+        if first is None or info is None:
+            names = "\n".join(dropped[:8]) + ("\n…" if len(dropped) > 8 else "")
+            QMessageBox.warning(
+                self,
+                "无法识别的文件",
+                f"没有找到可用的音视频文件：\n{names}",
+            )
+            return
+
+        files = files[start:]
+        notes: list[str] = []
+        if dropped:
+            notes.append("已忽略非媒体文件：" + "、".join(dropped))
+        if info.warnings:
+            notes.append("\n".join(info.warnings))
+        if notes:
+            self._log("\n\n".join(notes))
+
         self.queue = files
         self.queue_index = 0
-        self.current = files[0]
+        self.current = first
         self._out_touched = False
+        self._failures.clear()
+        self._succeeded = 0
         self.btn_open.hide()
+        self.progress_box.hide()
+        self.bar.setValue(0)
 
-        info = ffmpeg.probe(self.ffprobe_path, files[0])
         self.info = info
-        self.medias[files[0]] = info
-        if info.warnings:
-            self._log("\n".join(info.warnings))
 
         self.lbl_name.setText(info.display_name)
         self.lbl_meta.setText(info.summary)
@@ -464,6 +510,10 @@ class MainWindow(QMainWindow):
         self._on_trim_changed(*self.trim_bar.values())
 
         if info.has_video:
+            self.lbl_video_plan.setText(
+                f"预计产物：{ffmpeg.fmt_clock(info.duration)} · "
+                f"{info.width}×{info.height} · 无音轨 · {info.path.suffix or '.mp4'}"
+            )
             self.preview.set_source_size(info.width, info.height)
             self.preview.reset_crop()
             self._set_crop_spins(0, 0, info.width, info.height)
@@ -538,8 +588,20 @@ class MainWindow(QMainWindow):
         self._schedule_preview()
         self._refresh()
 
+    def _restore_time_texts(self) -> None:
+        start, end = self.trim_bar.values()
+        self.ed_start.blockSignals(True)
+        self.ed_dur.blockSignals(True)
+        self.ed_start.setText(ffmpeg.fmt_clock(start))
+        self.ed_dur.setText(ffmpeg.fmt_clock(end - start))
+        self.ed_start.blockSignals(False)
+        self.ed_dur.blockSignals(False)
+
     def _apply_start_text(self) -> None:
-        value = ffmpeg.parse_clock(self.ed_start.text())
+        value = ffmpeg.parse_clock_strict(self.ed_start.text())
+        if value is None:
+            self._restore_time_texts()
+            return
         if self.info and self.info.duration:
             value = min(value, max(0.0, self.info.duration - 0.1))
         start, end = self.trim_bar.values()
@@ -547,8 +609,11 @@ class MainWindow(QMainWindow):
         self._on_trim_changed(*self.trim_bar.values())
 
     def _apply_dur_text(self) -> None:
+        span = ffmpeg.parse_clock_strict(self.ed_dur.text())
+        if span is None or span <= 0:
+            self._restore_time_texts()
+            return
         start, _end = self.trim_bar.values()
-        span = max(0.1, ffmpeg.parse_clock(self.ed_dur.text()))
         self.trim_bar.set_values(start, start + span)
         self._on_trim_changed(*self.trim_bar.values())
 
@@ -556,9 +621,12 @@ class MainWindow(QMainWindow):
         self.speed_slider.setValue(int(round(value * 100)))
 
     def _on_speed_slider(self, value: int) -> None:
-        self.lbl_speed.setText(f"{value / 100:g}×")
+        ratio = value / 100.0
+        self.lbl_speed.setText(f"{ratio:g}×")
+        for preset, button in self.speed_buttons:
+            button.setChecked(abs(preset - ratio) < 1e-6)
         if self.info and self.info.duration:
-            self.lbl_speed_eta.setText(f"预计时长 {ffmpeg.fmt_clock(self.info.duration / (value / 100))}")
+            self.lbl_speed_eta.setText(f"预计时长 {ffmpeg.fmt_clock(self.info.duration / ratio)}")
         self._refresh()
 
     def _on_crop_changed(self, x: int, y: int, w: int, h: int) -> None:
@@ -580,6 +648,11 @@ class MainWindow(QMainWindow):
         self.preview.set_crop_pixels(
             self.sp_x.value(), self.sp_y.value(), self.sp_w.value(), self.sp_h.value()
         )
+        # 画布会做越界钳制，钳制后把真实值写回数值框，避免显示与执行不一致
+        x, y, w, h = self.preview.crop_pixels()
+        shown = (self.sp_x.value(), self.sp_y.value(), self.sp_w.value(), self.sp_h.value())
+        if shown != (x, y, w, h):
+            self._set_crop_spins(x, y, w, h)
         self._refresh()
 
     def _reset_crop(self) -> None:
@@ -678,9 +751,12 @@ class MainWindow(QMainWindow):
             at = min(at, max(0.0, self.info.duration - 0.3))
         self._frame_seq += 1
         seq = self._frame_seq
+        source = self.current
         out = self._tmp / f"frame_{seq}.png"
-        thread = FrameThread(self.ffmpeg_path, self.current, at, out, self)
-        thread.ready.connect(lambda ok, path, _t, s=seq: self._on_frame(ok, path, s))
+        thread = FrameThread(self.ffmpeg_path, source, at, out, self)
+        thread.ready.connect(
+            lambda ok, path, _t, s=seq, src=source: self._on_frame(ok, path, s, src)
+        )
         thread.finished.connect(lambda t=thread: self._drop_frame_thread(t))
         self._frame_threads.append(thread)
         thread.start()
@@ -689,8 +765,8 @@ class MainWindow(QMainWindow):
         if thread in self._frame_threads:
             self._frame_threads.remove(thread)
 
-    def _on_frame(self, ok: bool, path: str, seq: int) -> None:
-        if seq != self._frame_seq or not ok or not self.info:
+    def _on_frame(self, ok: bool, path: str, seq: int, source: Path) -> None:
+        if seq != self._frame_seq or not ok or not self.info or source != self.current:
             return
         pixmap = QPixmap(path)
         if pixmap.isNull():
@@ -723,6 +799,8 @@ class MainWindow(QMainWindow):
         if not self._check_output_dir():
             return
         self.queue_index = 0
+        self._failures.clear()
+        self._succeeded = 0
         self.progress_box.show()
         self.bar.setValue(0)
         self._set_busy(True)
@@ -760,7 +838,7 @@ class MainWindow(QMainWindow):
         src = self.queue[self.queue_index]
         info = self.medias.get(src)
         if info is None:
-            info = ffmpeg.probe(self.ffprobe_path, src)
+            info = ffmpeg.probe(self.ffprobe_path, src, self.ffmpeg_path)
             self.medias[src] = info
 
         params = self._collect()
@@ -768,24 +846,33 @@ class MainWindow(QMainWindow):
         if error:
             self._set_queue_status(self.queue_index, "跳过（参数不适用）")
             self._log(f"[跳过] {src.name}：{error}")
+            self._failures.append((src.name, f"跳过：{error}"))
             self.queue_index += 1
             self._run_next()
             return
 
         dst = self._output_for(src, info, params)
+        if dst.exists():
+            # 绝不覆盖已有文件：这样取消或失败时的清理才不会误删用户的旧成片
+            dst = ops.unique_path(dst)
+        if len(self.queue) == 1 and str(dst) != self.out_edit.text().strip():
+            self.out_edit.setText(str(dst))
+            self._out_touched = True
+
         try:
             command = ops.build(self.ffmpeg_path, src, dst, params, info)
         except ValueError as exc:
             self._set_queue_status(self.queue_index, "失败")
             self._log(f"[失败] {exc}")
+            self._failures.append((src.name, str(exc)))
             self.queue_index += 1
             self._run_next()
             return
 
-        self._cur_total = command.expected_seconds
         self._current_dst = dst
+        self.bar.setValue(0)
         self._set_queue_status(self.queue_index, "处理中…")
-        self.lbl_status.setText(f"0%  ·  {ffmpeg.fmt_clock(command.expected_seconds)} 总量")
+        self.lbl_status.setText(f"0%  ·  共 {ffmpeg.fmt_clock(command.expected_seconds)}")
         self.log.setPlainText(" ".join(command.argv))
 
         self.job = JobThread(command.argv, command.expected_seconds, self)
@@ -804,10 +891,12 @@ class MainWindow(QMainWindow):
         job = self.job
         self.job = None
         cancelled = bool(job and job.cancelled)
-        dst = getattr(self, "_current_dst", None)
+        dst = self._current_dst
+        name = self.queue[self.queue_index].name if self.queue_index < len(self.queue) else ""
 
         if code == 0:
             self.bar.setValue(1000)
+            self._succeeded += 1
             self._set_queue_status(self.queue_index, "完成")
             self.lbl_status.setText("完成")
             self._last_output = dst
@@ -820,11 +909,7 @@ class MainWindow(QMainWindow):
         if cancelled or code == -2:
             self.bar.setValue(0)
             self.lbl_status.setText("已取消")
-            if dst:
-                try:
-                    Path(dst).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._discard_partial(dst)
             self._set_queue_status(self.queue_index, "已取消")
             self._finish_all()
             return
@@ -832,10 +917,21 @@ class MainWindow(QMainWindow):
         tail = [line for line in (err_lines or []) if line.strip()]
         message = tail[-1] if tail else f"ffmpeg 退出码 {code}"
         self._log("\n".join(tail[-8:]))
-        self.lbl_status.setText("失败")
         self._set_queue_status(self.queue_index, "失败")
-        self._finish_all()
-        QMessageBox.critical(self, "处理失败", self._humanize(message))
+        self._failures.append((name, self._humanize(message)))
+        self._discard_partial(dst)
+        # 失败不阻塞后续文件
+        self.queue_index += 1
+        self._run_next()
+
+    def _discard_partial(self, dst: Path | None) -> None:
+        """清理半成品。输出路径在 _run_next 里保证是新建的，不会误删旧文件。"""
+        if not dst:
+            return
+        try:
+            Path(dst).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _humanize(self, message: str) -> str:
         low = message.lower()
@@ -851,12 +947,25 @@ class MainWindow(QMainWindow):
 
     def _finish_all(self) -> None:
         if self.queue_index >= len(self.queue):
-            done = len(self.queue)
-            if done > 1:
-                self.lbl_status.setText(f"全部结束（{done} 个文件）")
-            self.bar.setValue(1000 if done else 0)
+            if self._succeeded == 0 and self._failures:
+                self.lbl_status.setText("没有文件处理成功")
+            elif len(self.queue) > 1:
+                self.lbl_status.setText(
+                    f"全部结束（成功 {self._succeeded}/{len(self.queue)}）"
+                )
         self.progress_box.show()
         self._set_busy(False)
+        if self._failures:
+            self._show_failures()
+
+    def _show_failures(self) -> None:
+        """批量结束后汇总一次，不在每个文件失败时弹窗打断。"""
+        lines = [f"· {name}\n  {msg}" for name, msg in self._failures[:5]]
+        text = "\n\n".join(lines)
+        if len(self._failures) > 5:
+            text += f"\n\n… 另有 {len(self._failures) - 5} 个"
+        QMessageBox.warning(self, f"{len(self._failures)} 个文件未处理成功", text)
+        self._failures.clear()
 
     def _set_busy(self, busy: bool) -> None:
         self.btn_cancel.setEnabled(busy)
@@ -877,11 +986,14 @@ class MainWindow(QMainWindow):
             self.btn_cancel.setEnabled(False)
 
     def _open_output(self) -> None:
-        if self._last_output and Path(self._last_output).exists():
-            open_folder(Path(self._last_output).parent)
-        elif self.out_edit.text().strip():
-            target = Path(self.out_edit.text().strip())
-            open_folder(target.parent if target.suffix else target)
+        candidates = [self._last_output]
+        text = self.out_edit.text().strip()
+        if text:
+            candidates.append(Path(text))
+        for candidate in candidates:
+            if candidate and Path(candidate).exists():
+                reveal_in_explorer(Path(candidate))
+                return
 
     # ==================================================================
     # 杂项
@@ -926,11 +1038,14 @@ class MainWindow(QMainWindow):
             self.load_files(files)
 
     def _restore_geometry(self) -> None:
-        size = self.cfg.get("window_size") or [1100, 780]
-        self.resize(QSize(int(size[0]), int(size[1])))
-        pos = self.cfg.get("window_pos") or []
-        if len(pos) == 2:
-            self.move(int(pos[0]), int(pos[1]))
+        try:
+            size = self.cfg.get("window_size") or [1100, 780]
+            self.resize(QSize(int(size[0]), int(size[1])))
+            pos = self.cfg.get("window_pos") or []
+            if len(pos) == 2:
+                self.move(int(pos[0]), int(pos[1]))
+        except (TypeError, ValueError, IndexError):
+            self.resize(1100, 780)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.job is not None:

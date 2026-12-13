@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -146,8 +147,29 @@ class MediaInfo:
         return " · ".join(bits)
 
 
-def probe(ffprobe_path: str, media: str | Path) -> MediaInfo:
+def _usable(path: str | None) -> bool:
+    """既接受绝对路径，也接受 PATH 里能解析到的命令名。"""
+    if not path:
+        return False
+    return Path(path).is_file() or shutil.which(path) is not None
+
+
+def probe(
+    ffprobe_path: str | None,
+    media: str | Path,
+    ffmpeg_path: str | None = None,
+) -> MediaInfo:
+    """优先用 ffprobe；没有 ffprobe 时退回解析 `ffmpeg -i` 的输出。"""
     info = MediaInfo(path=Path(media))
+    if _usable(ffprobe_path):
+        return _probe_with_ffprobe(str(ffprobe_path), info)
+    if _usable(ffmpeg_path):
+        return _probe_with_ffmpeg(str(ffmpeg_path), info)
+    info.warnings.append("未找到 ffprobe 或 ffmpeg，无法读取媒体信息")
+    return info
+
+
+def _probe_with_ffprobe(ffprobe_path: str, info: MediaInfo) -> MediaInfo:
     cmd = [
         ffprobe_path,
         "-v",
@@ -156,7 +178,7 @@ def probe(ffprobe_path: str, media: str | Path) -> MediaInfo:
         "json",
         "-show_format",
         "-show_streams",
-        str(media),
+        str(info.path),
     ]
     try:
         res = subprocess.run(
@@ -207,6 +229,67 @@ def probe(ffprobe_path: str, media: str | Path) -> MediaInfo:
             info.acodec = str(stream.get("codec_name") or "")
             if not info.duration:
                 info.duration = _to_float(stream.get("duration"))
+
+    if not info.has_video and not info.has_audio:
+        info.warnings.append("文件中没有可用的音视频流")
+    return info
+
+
+_RE_DURATION = re.compile(r"Duration:\s*(\d+):(\d\d):(\d\d(?:\.\d+)?)")
+_RE_VIDEO = re.compile(r"Video:\s*([A-Za-z0-9_]+).*?,\s*(\d{2,6})x(\d{2,6})")
+_RE_AUDIO = re.compile(r"Audio:\s*([A-Za-z0-9_]+)")
+_RE_FPS = re.compile(r"(\d+(?:\.\d+)?)\s*fps")
+
+
+def _probe_with_ffmpeg(ffmpeg_path: str, info: MediaInfo) -> MediaInfo:
+    """没有 ffprobe 时的兜底：解析 `ffmpeg -i` 打印到 stderr 的流信息。"""
+    try:
+        res = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-nostdin", "-i", str(info.path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        info.warnings.append(f"ffmpeg 探测失败：{exc}")
+        return info
+
+    text = res.stderr or ""
+    match = _RE_DURATION.search(text)
+    if match:
+        hours, minutes, seconds = (
+            int(match.group(1)),
+            int(match.group(2)),
+            float(match.group(3)),
+        )
+        info.duration = hours * 3600 + minutes * 60 + seconds
+
+    for line in text.splitlines():
+        if "Stream #" not in line:
+            continue
+        if "Video:" in line and not info.has_video:
+            info.has_video = True
+            video = _RE_VIDEO.search(line)
+            if video:
+                info.vcodec = video.group(1).lower()
+                info.width = int(video.group(2))
+                info.height = int(video.group(3))
+            fps = _RE_FPS.search(line)
+            if fps:
+                info.fps = float(fps.group(1))
+        elif "Audio:" in line and not info.has_audio:
+            info.has_audio = True
+            audio = _RE_AUDIO.search(line)
+            if audio:
+                info.acodec = audio.group(1).lower()
+
+    try:
+        info.size_bytes = info.path.stat().st_size
+    except OSError:
+        pass
 
     if not info.has_video and not info.has_audio:
         info.warnings.append("文件中没有可用的音视频流")
@@ -356,10 +439,6 @@ def extract_frame(
     return res.returncode == 0 and Path(out_png).is_file()
 
 
-def duration_of(ffprobe_path: str, media: str | Path) -> float:
-    return probe(ffprobe_path, media).duration
-
-
 # --------------------------------------------------------------------------
 # 时间格式化
 # --------------------------------------------------------------------------
@@ -372,7 +451,7 @@ def fmt_clock(seconds: float) -> str:
 
 
 def parse_clock(text: str) -> float:
-    """接受 '90'、'1:30'、'00:01:30.5' 等写法。"""
+    """接受 '90'、'1:30'、'00:01:30.5' 等写法；非法输入返回 0.0。"""
     text = (text or "").strip()
     if not text:
         return 0.0
@@ -386,3 +465,14 @@ def parse_clock(text: str) -> float:
         return total
     except ValueError:
         return 0.0
+
+
+_CLOCK_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d+)?$")
+
+
+def parse_clock_strict(text: str) -> float | None:
+    """严格解析；格式非法返回 None，避免把垃圾输入静默当成 0。"""
+    text = (text or "").strip()
+    if not _CLOCK_RE.match(text):
+        return None
+    return parse_clock(text)
