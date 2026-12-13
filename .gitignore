@@ -1,68 +1,69 @@
-# Prerequisites
-*.d
+# ============================================================
+# VideoEditor4YWJ  —  Python + PySide6(Qt6) + PyInstaller
+# ============================================================
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
+# ---------- Python 字节码 / 缓存 ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
 
-# Precompiled Headers
-*.gch
-*.pch
+# ---------- 虚拟环境 ----------
+.venv/
+venv/
+env/
+ENV/
+.python-version
 
-# Linker files
-*.ilk
+# ---------- 打包与构建产物 ----------
+build/
+dist/
+*.egg-info/
+.eggs/
+sdist/
+wheels/
+# PyInstaller 的 .spec 是手工维护的源码，保留入库
+*.spec.bak
+!*.spec
 
-# Debugger Files
-*.pdb
+# ---------- 测试 / 静态检查缓存 ----------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
-*.so.*
+# ---------- Qt / PySide6 运行时副产物 ----------
+*.qm
+translations/*.ts
+.rcc/
+*_rc.py
 
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
-
-# Build directories
-[Bb]uild/
-[Bb]uild-*/
-cmake-build-*/
-
-# CMake generated files
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake
-Makefile
-install_manifest.txt
-compile_commands.json
-
-# Temporary files
+# ---------- 运行时生成物（本程序会产生）----------
+# 临时抽帧、半成品输出、任务日志
+.runtime/
+*.ffmpeg.log
+output/
+temp/
+tmp/
 *.tmp
-*.log
-*.bak
+*.part
+
+# ---------- 本地个人配置（不入库，默认路径在 %APPDATA%）----------
+config.local.json
+settings.local.json
+*.local.json
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
 *.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
 
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
-Testing/
-.cache/
+# ---------- WorkBuddy 工作区数据（会话记忆等，不入库）----------
+.workbuddy/
